@@ -1,0 +1,17 @@
+{
+  "rabbit_version": "3.13.0",
+  "vhosts": [{ "name": "/" }],
+  "exchanges": [
+    { "name": "energypulse.dlx", "vhost": "/", "type": "direct", "durable": true, "auto_delete": false, "internal": false, "arguments": {} }
+  ],
+  "queues": [
+    {
+      "name": "energypulse.meteo", "vhost": "/", "durable": true, "auto_delete": false,
+      "arguments": { "x-dead-letter-exchange": "energypulse.dlx", "x-dead-letter-routing-key": "meteo.dead" }
+    },
+    { "name": "energypulse.meteo.dlq", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {} }
+  ],
+  "bindings": [
+    { "source": "energypulse.dlx", "vhost": "/", "destination": "energypulse.meteo.dlq", "destination_type": "queue", "routing_key": "meteo.dead", "arguments": {} }
+  ]
+}

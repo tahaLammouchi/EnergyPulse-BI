@@ -1,0 +1,282 @@
+{
+  "name": "EnergyPulse - Producer météo (Sceaux)",
+  "nodes": [
+    {
+      "id": "n1",
+      "name": "Toutes les heures (Paris)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "2 * * * *"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "n2",
+      "name": "Au démarrage de n8n (rattrapage)",
+      "type": "n8n-nodes-base.n8nTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        200
+      ],
+      "parameters": {
+        "events": [
+          "init",
+          "activate"
+        ]
+      }
+    },
+    {
+      "id": "n3",
+      "name": "Lire le checkpoint",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        260,
+        100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT to_char(COALESCE(\n  (SELECT last_event_ts FROM etl_checkpoint WHERE pipeline = 'meteo_realtime'),\n  (SELECT MAX(t.date_heure) FROM fact_meteo m JOIN dim_temps t USING (temps_id))\n), 'YYYY-MM-DD\"T\"HH24:MI:SS') AS last_ts;",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "REMPLACER",
+          "name": "EnergyPulse DW"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "n4",
+      "name": "Calculer la fenêtre",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        520,
+        100
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Entrée : { last_ts: \"2026-11-25T23:00:00\" }  (heure locale Europe/Paris, sans fuseau — comme dim_temps)\nconst lastTs = $input.first().json.last_ts;\n\n// Heure actuelle à Paris, arrondie à l'heure : \"2026-12-03T15:00:00\"\nconst nowParis = new Date().toLocaleString('sv-SE', { timeZone: 'Europe/Paris' }); // \"2026-12-03 15:07:12\"\nconst nowFloor = nowParis.slice(0, 13).replace(' ', 'T') + ':00:00';\n\n// Rien à faire : l'heure courante est déjà traitée\nif (nowFloor <= lastTs) {\n  return [];\n}\n\nconst day = (s) => Date.UTC(+s.slice(0, 4), +s.slice(5, 7) - 1, +s.slice(8, 10));\nconst gapDays = Math.round((day(nowFloor) - day(lastTs)) / 86400000);\n\n// L'API Forecast d'Open-Meteo ne remonte que 92 jours en arrière\nif (gapDays > 92) {\n  throw new Error('Indisponibilité de ' + gapDays + ' jours (> 92) : rattrapage manuel nécessaire via archive-api.open-meteo.com');\n}\nconst pastDays = Math.max(1, gapDays);\n\nconst url = 'https://api.open-meteo.com/v1/forecast'\n  + '?latitude=48.7764&longitude=2.2903'\n  + '&hourly=temperature_2m,relative_humidity_2m,wind_speed_10m'\n  + '&timezone=Europe%2FParis'\n  + '&past_days=' + pastDays\n  + '&forecast_days=1';\n\nreturn [{ json: { last_ts: lastTs, now_floor: nowFloor, past_days: pastDays, url } }];"
+      }
+    },
+    {
+      "id": "n5",
+      "name": "Open-Meteo (Sceaux)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        780,
+        100
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $json.url }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "n6",
+      "name": "Construire les événements",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1040,
+        100
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const w = $('Calculer la fenêtre').first().json;\nconst h = $input.first().json.hourly;\nif (!h || !h.time) throw new Error('Réponse Open-Meteo inattendue : pas de bloc \"hourly\"');\n\nconst events = [];\nconst seen = new Set();\nfor (let i = 0; i < h.time.length; i++) {\n  const t = h.time[i] + ':00';                       // \"2026-12-03T15:00\" -> \"2026-12-03T15:00:00\"\n  if (t <= w.last_ts || t > w.now_floor) continue;   // uniquement (dernier traité, maintenant]\n  if (seen.has(t)) continue;                         // heure répétée au passage à l'heure d'hiver\n  seen.add(t);\n  const temp = h.temperature_2m[i];\n  const rh = h.relative_humidity_2m[i];\n  if (temp === null || rh === null) break;           // premier trou : on s'arrête, le checkpoint ne saute aucune heure\n  events.push({\n    event_id: 'meteo:1:' + t,\n    date_heure: t,\n    localisation_id: 1,\n    temperature: temp,\n    relative_humidity: rh,\n    wind_speed_10m: h.wind_speed_10m ? h.wind_speed_10m[i] : null,\n    source_meteo_id: 2,                              // dim_source_meteo : REALTIME\n    produced_at: new Date().toISOString(),\n  });\n}\nevents.sort((a, b) => (a.date_heure < b.date_heure ? -1 : 1));   // ordre chronologique strict\nif (events.length === 0) return [];\n\nreturn events.map((e) => ({\n  json: {\n    ...e,\n    publish_body: {\n      properties: { delivery_mode: 2, content_type: 'application/json', message_id: e.event_id, type: 'meteo.hourly' },\n      routing_key: 'energypulse.meteo',\n      payload: JSON.stringify(e),\n      payload_encoding: 'string',\n    },\n  },\n}));"
+      }
+    },
+    {
+      "id": "n7",
+      "name": "Publier dans RabbitMQ",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1300,
+        100
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://rabbitmq:15672/api/exchanges/%2F/amq.default/publish",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.publish_body) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "credentials": {
+        "httpBasicAuth": {
+          "id": "REMPLACER",
+          "name": "RabbitMQ Management"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000
+    },
+    {
+      "id": "n8",
+      "name": "Vérifier le routage",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1560,
+        100
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const events = $('Construire les événements').all().map((i) => i.json);\nconst results = $input.all().map((i) => i.json);\n\nif (results.length !== events.length || results.some((r) => r.routed !== true)) {\n  throw new Error('Au moins un message n\\'a pas été routé vers la queue energypulse.meteo (queue absente ?). Checkpoint NON mis à jour.');\n}\nconst last = events.map((e) => e.date_heure).sort().pop();\nreturn [{ json: { last_ts: last, published: events.length } }];"
+      }
+    },
+    {
+      "id": "n9",
+      "name": "Mettre à jour le checkpoint",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1820,
+        100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO etl_checkpoint (pipeline, last_event_ts)\nVALUES ('meteo_realtime', $1::timestamp)\nON CONFLICT (pipeline) DO UPDATE\nSET last_event_ts = GREATEST(etl_checkpoint.last_event_ts, EXCLUDED.last_event_ts),\n    updated_at = now();",
+        "options": {
+          "queryReplacement": "={{ $json.last_ts }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "REMPLACER",
+          "name": "EnergyPulse DW"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    }
+  ],
+  "connections": {
+    "Toutes les heures (Paris)": {
+      "main": [
+        [
+          {
+            "node": "Lire le checkpoint",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Au démarrage de n8n (rattrapage)": {
+      "main": [
+        [
+          {
+            "node": "Lire le checkpoint",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Lire le checkpoint": {
+      "main": [
+        [
+          {
+            "node": "Calculer la fenêtre",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Calculer la fenêtre": {
+      "main": [
+        [
+          {
+            "node": "Open-Meteo (Sceaux)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Open-Meteo (Sceaux)": {
+      "main": [
+        [
+          {
+            "node": "Construire les événements",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Construire les événements": {
+      "main": [
+        [
+          {
+            "node": "Publier dans RabbitMQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Publier dans RabbitMQ": {
+      "main": [
+        [
+          {
+            "node": "Vérifier le routage",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Vérifier le routage": {
+      "main": [
+        [
+          {
+            "node": "Mettre à jour le checkpoint",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Paris",
+    "saveManualExecutions": true,
+    "executionTimeout": 600
+  },
+  "pinData": {},
+  "active": false
+}

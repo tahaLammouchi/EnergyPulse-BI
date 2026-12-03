@@ -1,0 +1,112 @@
+
+services:
+  # ----------------------------------------------------------------
+  # DATA WAREHOUSE - PostgreSQL
+  # ----------------------------------------------------------------
+  postgres:
+    image: postgres:16
+    container_name: energypulse_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-energypulse_dw}
+      POSTGRES_USER: ${POSTGRES_USER:-energypulse}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-energypulse}
+      TZ: Europe/Paris
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./database/dw.sql.gz:/docker-entrypoint-initdb.d/00-dw.sql.gz:ro
+    networks:
+      - energypulse_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-energypulse} -d ${POSTGRES_DB:-energypulse_dw}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ----------------------------------------------------------------
+  # MESSAGE QUEUE - RabbitMQ
+  # ----------------------------------------------------------------
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    container_name: energypulse_rabbitmq
+    hostname: energypulse-rabbit
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-energypulse}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-energypulse}
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+      - ./rabbitmq/rabbitmq.conf:/etc/rabbitmq/conf.d/20-energypulse.conf:ro
+      - ./rabbitmq/definitions.json:/etc/rabbitmq/definitions.json:ro
+    networks:
+      - energypulse_net
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  # ----------------------------------------------------------------
+  # PRODUCER - n8n
+  # ----------------------------------------------------------------
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:2.49.8
+    container_name: energypulse_n8n
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      GENERIC_TIMEZONE: Europe/Paris
+      TZ: Europe/Paris
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY}
+      N8N_SECURE_COOKIE: "false"
+      N8N_DIAGNOSTICS_ENABLED: "false"
+    ports:
+      - "5678:5678"
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./n8n/workflows:/workflows:ro
+    networks:
+      - energypulse_net
+
+  # ----------------------------------------------------------------
+  # CONSUMER - SIMULATOR
+  # ----------------------------------------------------------------
+  simulator:
+    image: tahalammouchi/energypulse-simulator:1.0
+    container_name: energypulse_simulator
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    env_file:
+      - .env
+    networks:
+      - energypulse_net
+
+# ----------------------------------------------------------------
+# PERSISTENT VOLUMES
+# ----------------------------------------------------------------
+volumes:
+  postgres_data:
+  rabbitmq_data:
+  n8n_data:
+
+# ----------------------------------------------------------------
+# NETWORK
+# ----------------------------------------------------------------
+networks:
+  energypulse_net:
+    name: energypulse_net
+    driver: bridge
